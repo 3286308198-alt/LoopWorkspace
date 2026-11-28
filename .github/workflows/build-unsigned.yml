@@ -25,6 +25,15 @@ jobs:
           sudo xcode-select --switch "$LATEST_XCODE/Contents/Developer"
           xcodebuild -version
 
+      - name: Verify submodules
+        run: |
+          git submodule status --recursive | head -30
+          echo "--- counts ---"
+          for d in LoopKit Loop LoopSupport CGMBLEKit MinimedKit RileyLinkKit OmnipodKit MedtrumKit; do
+            printf "%s: %s files\n" "$d" "$(find "$d" -type f 2>/dev/null | wc -l)"
+          done
+          ls LoopKit | head
+
       - name: Apply workspace patches
         run: |
           if ls ./patches/* >/dev/null 2>&1; then
@@ -47,7 +56,8 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM="" \
             PROVISIONING_PROFILE_SPECIFIER="" \
-            archive 2>&1 | tee build.log | tail -n 300
+            SWIFT_ENABLE_EXPLICIT_MODULES=NO \
+            archive 2>&1 | tee build.log | tail -n 400
 
       - name: Package unsigned IPA
         if: success()
