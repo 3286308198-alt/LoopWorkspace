@@ -1,0 +1,123 @@
+name: Build Free-Sign IPA (no App Group dependency)
+run-name: Free-sign build (${{ github.ref_name }})
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build IPA that runs without App Group
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Pick newest Xcode
+        run: |
+          LATEST_XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          sudo xcode-select --switch "$LATEST_XCODE/Contents/Developer"
+          xcodebuild -version
+
+      - name: Apply App Group fallback patch
+        run: |
+          python3 - <<'PY'
+          import re, sys
+
+          def sub_file(path, pattern, repl, flags=re.S):
+              s = open(path, encoding='utf-8').read()
+              s2, n = re.subn(pattern, repl, s, flags=flags)
+              if n == 0:
+                  print("PATTERN MISSING:", path, file=sys.stderr); sys.exit(1)
+              open(path, 'w', encoding='utf-8').write(s2)
+              print("patched", path, "x", n)
+
+          # 1. PersistedProperty: shared reads/writes fall back to local Documents when App Group is unavailable
+          sub_file(
+              "Loop/LoopCore/PersistedProperty.swift",
+              r'guard let directoryURL = FileManager\.default\.containerURL\(forSecurityApplicationGroupIdentifier: appGroup\) else \{(?:(?!documents = directoryURL).)*?documents = directoryURL\.appendingPathComponent\("com\.loopkit\.LoopKit", isDirectory: true\)',
+              '''let directoryURL: URL
+                  if let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup) {
+                      directoryURL = groupURL
+                  } else {
+                      directoryURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                  }
+                  documents = directoryURL.appendingPathComponent("com.loopkit.LoopKit", isDirectory: true)'''
+          )
+
+          # 2. PersistenceController: fallback to Documents instead of root "/"
+          sub_file(
+              "Loop/LoopCore/PersistenceController.swift",
+              r'return self\.init\(directoryURL: URL\(fileURLWithPath: "/"\)\)',
+              'return self.init(directoryURL: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0])'
+          )
+
+          # 3. LoopAppManager: remove force unwrap of app group defaults
+          sub_file(
+              "Loop/Loop/Managers/LoopAppManager.swift",
+              r'UserDefaults\.appGroup!',
+              'UserDefaults.appGroup ?? .standard'
+          )
+          PY
+
+      - name: Check patch result
+        run: |
+          grep -n -A8 "containerURL(forSecurityApplicationGroupIdentifier" Loop/LoopCore/PersistedProperty.swift
+          grep -n "directoryURL: FileManager" Loop/LoopCore/PersistenceController.swift
+          grep -n "UserDefaults.appGroup" Loop/Loop/Managers/LoopAppManager.swift
+
+      - name: Apply workspace patches
+        run: |
+          if ls ./patches/* >/dev/null 2>&1; then
+            git apply ./patches/* --allow-empty -v --whitespace=fix
+          else
+            echo "no patches"
+          fi
+
+      - name: Build unsigned archive
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -workspace LoopWorkspace.xcworkspace \
+            -scheme LoopWorkspace \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$PWD/build/Loop.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="ABCDE12345" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            archive 2>&1 | tee build.log | tail -n 400
+
+      - name: Package lite unsigned IPA (main app only)
+        if: success()
+        run: |
+          set -e
+          APP_PATH=$(find build/Loop.xcarchive/Products/Applications -maxdepth 1 -name "*.app" | head -1)
+          du -sh "$APP_PATH"
+          rm -rf Payload && mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          rm -rf Payload/*.app/Watch Payload/*.app/PlugIns
+          zip -qry Loop-3.14.13-free-sign.ipa Payload
+          ls -lh Loop-3.14.13-free-sign.ipa
+
+      - name: Upload IPA
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Loop-free-sign-ipa
+          path: Loop-3.14.13-free-sign.ipa
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: free-sign-log
+          path: build.log
+          retention-days: 7
