@@ -69,6 +69,21 @@ jobs:
           grep -n "directoryURL: FileManager" Loop/LoopCore/PersistenceController.swift
           grep -n "UserDefaults.appGroup" Loop/Loop/Managers/LoopAppManager.swift
 
+      - name: Disable Siri (required for free signing)
+        run: |
+          python3 - <<'PY'
+          p = 'LoopConfigOverride.xcconfig'
+          s = open(p).read()
+          if 'SIRI_DISABLED' not in s:
+              out = []
+              for line in s.splitlines():
+                  if line.strip().startswith('SWIFT_ACTIVE_COMPILATION_CONDITIONS'):
+                      line = line.rstrip() + ' SIRI_DISABLED'
+                  out.append(line)
+              open(p, 'w').write('\n'.join(out) + '\n')
+          print(open(p).read())
+          PY
+
       - name: Apply workspace patches
         run: |
           if ls ./patches/* >/dev/null 2>&1; then
@@ -102,6 +117,17 @@ jobs:
           rm -rf Payload && mkdir -p Payload
           cp -R "$APP_PATH" Payload/
           rm -rf Payload/*.app/Watch Payload/*.app/PlugIns
+          python3 - <<'PY'
+          import plistlib
+          p = 'Payload/Loop.app/Info.plist'
+          d = plistlib.load(open(p, 'rb'))
+          d['CFBundleIdentifier'] = 'com.ninuo.loop'
+          for t in d.get('CFBundleURLTypes', []):
+              if t.get('CFBundleURLName', '').startswith('com.ABCDE12345'):
+                  t['CFBundleURLName'] = 'com.ninuo.loop'
+          plistlib.dump(d, open(p, 'wb'), fmt=plistlib.FMT_BINARY)
+          print('bundle id:', plistlib.load(open(p, 'rb'))['CFBundleIdentifier'])
+          PY
           zip -qry Loop-3.14.13-free-sign.ipa Payload
           ls -lh Loop-3.14.13-free-sign.ipa
 
