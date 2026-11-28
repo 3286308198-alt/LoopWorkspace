@@ -47,7 +47,7 @@ jobs:
           set -o pipefail
           xcodebuild \
             -workspace LoopWorkspace.xcworkspace \
-            -scheme Loop \
+            -scheme LoopWorkspace \
             -configuration Release \
             -destination 'generic/platform=iOS' \
             -archivePath "$PWD/build/Loop.xcarchive" \
@@ -56,7 +56,6 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM="" \
             PROVISIONING_PROFILE_SPECIFIER="" \
-            SWIFT_ENABLE_EXPLICIT_MODULES=NO \
             archive 2>&1 | tee build.log | tail -n 400
 
       - name: Package unsigned IPA
