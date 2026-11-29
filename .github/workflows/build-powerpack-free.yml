@@ -1,0 +1,139 @@
+name: Build PowerPack free-sign ipa (Loop fork, more features)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build PowerPack IPA that runs without App Group
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout upstream PowerPack (Loop fork)
+        uses: actions/checkout@v4
+        with:
+          repository: LoopPowerPack/LoopWorkspace
+          ref: feat/AllFeatures
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Pick newest Xcode
+        run: |
+          LATEST_XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          sudo xcode-select --switch "$LATEST_XCODE/Contents/Developer"
+          xcodebuild -version
+
+      - name: Apply App Group fallback patch
+        run: |
+          python3 - <<'PY'
+          import re, sys
+
+          def sub_file(path, pattern, repl, flags=re.S):
+              s = open(path, encoding='utf-8').read()
+              s2, n = re.subn(pattern, repl, s, flags=flags)
+              if n == 0:
+                  print("PATTERN MISSING:", path, file=sys.stderr); sys.exit(1)
+              open(path, 'w', encoding='utf-8').write(s2)
+              print("patched", path, "x", n)
+
+          # 1. PersistedProperty: shared reads/writes fall back to local Documents when App Group is unavailable
+          sub_file(
+              "Loop/LoopCore/PersistedProperty.swift",
+              r'guard let directoryURL = FileManager\.default\.containerURL\(forSecurityApplicationGroupIdentifier: appGroup\) else \{(?:(?!documents = directoryURL).)*?documents = directoryURL\.appendingPathComponent\("com\.loopkit\.LoopKit", isDirectory: true\)',
+              '''let directoryURL: URL
+                  if let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroup) {
+                      directoryURL = groupURL
+                  } else {
+                      directoryURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                  }
+                  documents = directoryURL.appendingPathComponent("com.loopkit.LoopKit", isDirectory: true)'''
+          )
+
+          # 2. PersistenceController: fallback to Documents instead of root "/"
+          sub_file(
+              "Loop/LoopCore/PersistenceController.swift",
+              r'return self\.init\(directoryURL: URL\(fileURLWithPath: "/"\)\)',
+              'return self.init(directoryURL: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0])'
+          )
+
+          # 3. LoopAppManager: remove force unwrap of app group defaults
+          sub_file(
+              "Loop/Loop/Managers/LoopAppManager.swift",
+              r'UserDefaults\.appGroup!',
+              'UserDefaults.appGroup ?? .standard'
+          )
+          PY
+
+      - name: Check patch result
+        run: |
+          grep -n -A8 "containerURL(forSecurityApplicationGroupIdentifier" Loop/LoopCore/PersistedProperty.swift
+          grep -n "directoryURL: FileManager" Loop/LoopCore/PersistenceController.swift
+          grep -n "UserDefaults.appGroup" Loop/Loop/Managers/LoopAppManager.swift
+
+      - name: Disable Siri (required for free signing)
+        run: |
+          python3 - <<'PY'
+          p = 'LoopConfigOverride.xcconfig'
+          s = open(p).read()
+          if 'SIRI_DISABLED' not in s:
+              out = []
+              for line in s.splitlines():
+                  if line.strip().startswith('SWIFT_ACTIVE_COMPILATION_CONDITIONS'):
+                      line = line.rstrip() + ' SIRI_DISABLED'
+                  out.append(line)
+              open(p, 'w').write('\n'.join(out) + '\n')
+          print(open(p).read())
+          PY
+
+      - name: Apply workspace patches
+        run: |
+          if ls ./patches/* >/dev/null 2>&1; then
+            git apply ./patches/* --allow-empty -v --whitespace=fix
+          else
+            echo "no patches"
+          fi
+
+      - name: Build (unsigned)
+        run: |
+          set -o pipefail
+          rm -rf build
+          xcodebuild -workspace LoopWorkspace.xcworkspace -scheme LoopWorkspace -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath build/LoopWorkspace.xcarchive archive \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM=ABCDE12345 > build.log 2>&1 || (tail -60 build.log; exit 1)
+
+      - name: Package lite unsigned IPA (main app only)
+        if: success()
+        run: |
+          set -e
+          APP_PATH=$(find build/LoopWorkspace.xcarchive/Products/Applications -maxdepth 1 -name "*.app" | head -1)
+          du -sh "$APP_PATH"
+          rm -rf Payload && mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          rm -rf Payload/*.app/Watch Payload/*.app/PlugIns
+          python3 - <<'PY'
+          import plistlib
+          p = 'Payload/Loop.app/Info.plist'
+          d = plistlib.load(open(p, 'rb'))
+          d['CFBundleIdentifier'] = 'com.ninuo.loop'
+          for t in d.get('CFBundleURLTypes', []):
+              if t.get('CFBundleURLName', '').startswith('com.ABCDE12345'):
+                  t['CFBundleURLName'] = 'com.ninuo.loop'
+          plistlib.dump(d, open(p, 'wb'), fmt=plistlib.FMT_BINARY)
+          print('bundle id:', plistlib.load(open(p, 'rb'))['CFBundleIdentifier'])
+          PY
+          zip -qry Loop-3.14.13-free-sign.ipa Payload
+          ls -lh Loop-3.14.13-free-sign.ipa
+
+      - name: Upload ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: PowerPack-free-sign-ipa
+          path: "Loop-3.14.13-free-sign.ipa"
+
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
